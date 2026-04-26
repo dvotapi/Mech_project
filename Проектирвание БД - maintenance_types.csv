@@ -1,0 +1,3 @@
+id,model_id,name,interval_hours,total_labor_norm (расчетное)
+1,JK830-2,ТО-50,50,"4,9"
+2,JK830-2,ТО-250,250,"7,7"

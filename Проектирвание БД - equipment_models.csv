@@ -1,0 +1,12 @@
+Поле,Тип,Пример из твоих файлов (JK830-2)
+model_id (PK),Integer,1
+machine_type,String,Буровая установка
+brand,String,JK Drilling
+model_name,String,JK830-2
+engine_brand,String,Cummins
+engine_model,String,QSZ13-C450-30
+engine_power,Float,335 (кВт)
+weight,Float,22.0 (т)
+length,Float,10.6 (м)
+width,Float,2.55 (м)
+height,Float,3.4 (м)

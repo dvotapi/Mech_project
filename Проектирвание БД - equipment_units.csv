@@ -1,0 +1,7 @@
+Поле,Тип,Описание
+unit_id (PK),Integer,Уникальный ID экземпляра
+model_id (FK),Integer,Ссылка на паспорт выше
+internal_id,String,Бортовой номер
+serial_number,String,Заводской серийник
+current_hours,Float,Актуальная наработка
+status,String,"""В работе"", ""На ТО"", ""Ремонт"""
