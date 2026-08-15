@@ -4,12 +4,16 @@ from datetime import date, datetime
 
 from sqlalchemy import (
     Boolean,
+    Column,
     Date,
     DateTime,
     Float,
     ForeignKey,
     Integer,
+    MetaData,
+    Numeric,
     String,
+    Table,
     Text,
     UniqueConstraint,
 )
@@ -18,6 +22,27 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 class Base(DeclarativeBase):
     pass
+
+
+SupabaseMetadata = MetaData(schema="public")
+
+DrillingRig = Table(
+    "drilling_rigs",
+    SupabaseMetadata,
+    Column("id", Integer, primary_key=True),
+    Column("garage_number", String),
+    Column("brand", String),
+    Column("model", String),
+)
+
+DrillingOperation = Table(
+    "drilling_operations",
+    SupabaseMetadata,
+    Column("id", Integer, primary_key=True),
+    Column("rig_id", Integer),
+    Column("work_date", Date),
+    Column("engine_hours_end", Numeric),
+)
 
 
 class EquipmentModel(Base):

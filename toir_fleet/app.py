@@ -13,16 +13,25 @@ from datetime import date, datetime
 import pandas as pd
 import streamlit as st
 from sqlalchemy import delete, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
-from toir_fleet.database import default_db_path, get_engine, get_session, init_schema
+from toir_fleet.database import (
+    default_db_path,
+    get_engine,
+    get_session,
+    get_supabase_engine,
+    init_schema,
+)
 from toir_fleet.engine import (
     aggregate_parts,
     average_daily_hours,
+    current_hours_with_source,
     expand_maintenance_card,
     eto_lines,
     forecast_date_next_to,
     forecast_days_to_next_to,
+    insert_drilling_operation,
     list_to_card_codes,
     status_color_for_remaining_hours,
     total_labor_hours,
@@ -49,6 +58,11 @@ def _engine():
     return eng
 
 
+@st.cache_resource
+def _supabase_engine():
+    return get_supabase_engine()
+
+
 def _ensure_loaded(sess: Session) -> None:
     from toir_fleet.models import ToCard
 
@@ -66,6 +80,13 @@ def _sess():
 
 def _model_wheeled(m: EquipmentModel | None) -> bool:
     return bool(m and m.wheeled)
+
+
+def _model_drilling(m: EquipmentModel | None) -> bool:
+    if not m or m.wheeled:
+        return False
+    mt = (m.machine_type or "").lower()
+    return "бур" in mt or "drill" in mt or mt in {"", "—"}
 
 
 def _format_unit_pick(u: EquipmentUnit) -> str:
@@ -101,11 +122,15 @@ def page_dashboard(sess: Session) -> None:
         st.warning("Нет единиц техники. Выполните загрузку CSV (init_db).")
         return
 
+    pg_engine = _supabase_engine()
     rows = []
     for u in units:
-        rem, days, code = forecast_days_to_next_to(sess, u.id, float(u.current_hours))
-        fdate = forecast_date_next_to(sess, u.id, float(u.current_hours))
-        avg = average_daily_hours(sess, u.id)
+        current_hours, source = current_hours_with_source(sess, u.id, pg_engine)
+        if current_hours is None:
+            current_hours = float(u.current_hours)
+        rem, days, code = forecast_days_to_next_to(sess, u.id, current_hours, pg_engine)
+        fdate = forecast_date_next_to(sess, u.id, current_hours, pg_engine=pg_engine)
+        avg = average_daily_hours(sess, u.id, pg_engine)
         model_name = u.model.model_name if u.model else ""
         wh = _model_wheeled(u.model)
         km_disp = round(float(u.current_km), 1) if wh and u.current_km is not None else "—"
@@ -114,7 +139,8 @@ def page_dashboard(sess: Session) -> None:
             {
                 "Бортовой номер": u.internal_id,
                 "Модель": model_name,
-                "Текущие м/ч": round(float(u.current_hours), 2),
+                "Текущие м/ч": round(float(current_hours), 2),
+                "Источник м/ч": source,
                 "Пробег, км": km_disp,
                 "Шасси": ch_disp,
                 "Следующее ТО": code or "—",
@@ -249,10 +275,15 @@ def page_max(sess: Session) -> None:
         st.error("Борт не найден в базе.")
         return
     unit_id = unit.id
+    pg_engine = _supabase_engine()
+    current_hours, current_source = current_hours_with_source(sess, unit.id, pg_engine)
+    current_hours = current_hours if current_hours is not None else float(unit.current_hours)
+    st.caption(f"Текущая наработка для ввода: {current_hours:g} м/ч. Источник: {current_source}.")
+    shift = st.date_input("Дата смены", value=date.today())
     new_h = st.number_input(
         "Новые моточасы",
         min_value=0.0,
-        value=float(unit.current_hours),
+        value=float(current_hours),
         step=0.1,
         format="%.2f",
     )
@@ -282,7 +313,9 @@ def page_max(sess: Session) -> None:
         if unit_db is None:
             st.error("Борт не найден.")
             return
-        if new_h < float(unit_db.current_hours):
+        prev_hours, prev_source = current_hours_with_source(sess, unit_db.id, pg_engine)
+        prev_hours = prev_hours if prev_hours is not None else float(unit_db.current_hours)
+        if new_h < float(prev_hours):
             st.error("Новые моточасы не могут быть меньше текущих.")
             return
         if unit_db.model and unit_db.model.wheeled and new_km is not None:
@@ -290,25 +323,45 @@ def page_max(sess: Session) -> None:
             if prev_km is not None and new_km < prev_km:
                 st.error("Новый пробег не может быть меньше текущего.")
                 return
-        unit_db.current_hours = new_h
-        if unit_db.model and unit_db.model.wheeled and new_km is not None:
+        is_wheeled = bool(unit_db.model and unit_db.model.wheeled)
+        is_drilling = _model_drilling(unit_db.model)
+        wrote_supabase = False
+        if is_drilling and pg_engine is not None:
+            try:
+                wrote_supabase = insert_drilling_operation(
+                    pg_engine,
+                    unit_db.internal_id,
+                    float(new_h),
+                    shift,
+                )
+            except SQLAlchemyError as ex:
+                st.error(f"Не удалось записать наработку в Supabase: {ex}")
+                return
+
+        unit_db.current_hours = float(new_h)
+        if is_wheeled and new_km is not None:
             unit_db.current_km = float(new_km)
             cm = (chassis_in or "").strip()
             unit_db.chassis_model = cm if cm else None
-        sess.add(
-            HourReading(
-                unit_id=unit_id,
-                hours_value=new_h,
-                km_value=float(new_km)
-                if (unit_db.model and unit_db.model.wheeled and new_km is not None)
-                else None,
-                recorded_at=datetime.utcnow(),
-                source="МАКС",
+
+        if is_wheeled or not wrote_supabase:
+            sess.add(
+                HourReading(
+                    unit_id=unit_id,
+                    hours_value=float(new_h),
+                    km_value=float(new_km) if (is_wheeled and new_km is not None) else None,
+                    recorded_at=datetime.utcnow(),
+                    source="МАКС" if is_wheeled else f"МАКС / fallback ({prev_source})",
+                )
             )
-        )
         sess.commit()
         _bump_dashboard_revision()
-        st.success("Сохранено. Откройте вкладку «Дашборд» — таблица обновится.")
+        if wrote_supabase:
+            st.success("Сохранено в Supabase. Локальная SQLite обновлена как кэш текущих м/ч.")
+        elif is_drilling:
+            st.warning("Борт не найден в Supabase или подключение не настроено. Записано в SQLite как fallback.")
+        else:
+            st.success("Сохранено в SQLite. Откройте вкладку «Дашборд» — таблица обновится.")
         st.rerun()
 
 

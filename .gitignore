@@ -1,6 +1,10 @@
 .venv/
 .DS_Store
 __pycache__/
+.streamlit/secrets.toml
+.env
+.env.*
+!.env.example
 *.sqlite3
 *.png
 *.pdf
